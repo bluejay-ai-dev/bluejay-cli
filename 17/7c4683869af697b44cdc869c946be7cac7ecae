@@ -1,0 +1,28 @@
+src/bluejay.ts
+  s_f05afea5e04710::t_91ef8c1851361c 52
+  s_f05afea5e04710::t_eca6e9985c92d9 160-161,167
+  s_f05afea5e04710::t_afcf206cdf1a11 2-3,7-8,11,14-20,27-28,30-31,33-50,53-65,68,70,73,93-101,126-130,141,155-158,162-166,168-217,223-227,231-237,239-241,244-249,251-253,255-269,272-332,334-346,349-354,356,359-362,365-378,381-384,386-401,403-406,409-427,429-451
+  s_f05afea5e04710::t_0e4edf7281f08a 218-222
+  s_f05afea5e04710::t_0299440b06e635 357-358
+  s_f05afea5e04710::t_16722b5731eba7 159
+README.md
+  s_f05afea5e04710::t_f0f0338340b697 3,7-15,18-21,23
+test/bluejay.test.mjs
+  s_f05afea5e04710::t_4835182e64fde0 3,27-28,31-46
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "177c4683869af697b44cdc869c946be7cac7ecae",
+  "prompts": {},
+  "sessions": {
+    "s_f05afea5e04710": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ce257040-1168-4f61-b744-ec41e4832872",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Lorenzo Taylor <lmtaylor9@dons.usfca.edu>"
+    }
+  }
+}
