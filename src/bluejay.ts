@@ -32,7 +32,7 @@ const out = (s: string) => process.stdout.write(s + "\n");
 const err = (s: string) => process.stderr.write(s + "\n");
 
 // ---- global flags, stripped before a tool sees its args ----
-const G = { json: false, jq: undefined as string | undefined, yes: false, help: false };
+const G = { json: false, jq: undefined as string | undefined, yes: false, help: false, limit: 30 };
 function takeGlobals(argv: string[]) {
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -112,7 +112,10 @@ const typeOf = (s: Schema = {}): string => {
 };
 const itemsOf = (s: Schema = {}): Schema | undefined => s.items ?? s.anyOf?.find((x) => x.items)?.items;
 const dash = (s: string) => s.replace(/_/g, "-");
-const firstLine = (s = "") => s.trim().split("\n")[0];
+export const summary = (s = "", w = 80) => {
+  const t = s.trim().split("\n")[0].split(/\s*[(,:]?\s*(?:via\s+)?(?:Bluejay\s+)?\b(?:GET|POST|PUT|PATCH|DELETE) \//)[0].split(/(?<=\.)\s/)[0].replace(/[\s,:;]+$/, "");
+  return t.length <= w ? t : t.slice(0, t.lastIndexOf(" ", w - 1)) + "…";
+};
 
 export function coerce(v: string, s: Schema | undefined): unknown {
   const t = typeOf(s);
@@ -158,7 +161,7 @@ export function parseArgs(argv: string[], tool: Tool) {
     args[name] = typeOf(s) === "array" && Array.isArray(args[name]) ? [...(args[name] as unknown[]), ...(val as unknown[])] : val;
   }
   const open = (tool.inputSchema.required ?? []).filter((r) => !(r in args));
-  if (positional.length > open.length) die(`Too many positional args for ${dash(tool.name)}. Use --flags.`);
+  if (positional.length > open.length) die(`Unexpected argument ${positional.slice(open.length).map((p) => `"${p}"`).join(", ")}. See \`--help\` for options.`);
   positional.forEach((v, i) => (args[open[i]] = coerce(v, props[open[i]])));
   return args;
 }
@@ -188,7 +191,7 @@ export const risky = (t: Tool) => /^(delete|release|end|merge|push|queue|start|s
 
 async function confirm(what: string) {
   if (G.yes) return;
-  if (!process.stdin.isTTY) die(`Refusing to ${what} without --yes (no terminal to confirm).`);
+  if (!process.stdin.isTTY) die(`Not run: ${what}. Pass --yes to confirm without a terminal.`);
   const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
   const a = await new Promise<string>((r) => rl.question(`${what[0].toUpperCase()}${what.slice(1)}? [y/N] `, r));
   rl.close();
@@ -201,12 +204,13 @@ function table(rows: Record<string, unknown>[]) {
   const scalar = (v: unknown) => v === null || ["string", "number", "boolean"].includes(typeof v);
   const keys = [...new Set(rows.slice(0, 20).flatMap((r) => Object.keys(r).filter((k) => scalar(r[k]))))];
   keys.sort((a, b) => (a === "id" ? -1 : b === "id" ? 1 : a === "name" ? -1 : b === "name" ? 1 : 0));
-  const cell = (v: unknown) => (v === null || v === undefined ? "" : String(v).replace(/\s+/g, " "));
+  const cell = (v: unknown) => (v === null || v === undefined ? "" : String(v).replace(/^(\d{4}-\d\d-\d\d)T(\d\d:\d\d)[\d:.]*(Z|[+-]\d\d:?\d\d)?$/, "$1 $2").replace(/\s+/g, " "));
   const width = process.stdout.columns || 120;
   const cols: { k: string; w: number }[] = [];
   let used = 0;
   for (const k of keys) {
-    const w = Math.min(48, Math.max(k.length, ...rows.map((r) => cell(r[k]).length)));
+    const full = Math.max(k.length, ...rows.map((r) => cell(r[k]).length));
+    const w = k === keys[keys.length - 1] ? Math.min(full, Math.max(k.length, width - used)) : Math.min(48, full);
     if (used + w > width && cols.length) break;
     cols.push({ k, w });
     used += w + 2;
@@ -225,13 +229,18 @@ function emit(data: unknown) {
     return out(typeof data === "string" ? data : JSON.stringify(data, null, 2));
   }
   const lists = Object.entries(data).filter(([, v]) => Array.isArray(v) && v.every((x) => x && typeof x === "object" && !Array.isArray(x)));
-  if (Array.isArray(data)) return out(table(data as Record<string, unknown>[]));
+  if (Array.isArray(data)) return emit({ items: data });
   const full = lists.filter(([, v]) => (v as unknown[]).length);
   const pick = full.length === 1 ? full[0] : !full.length && lists.length === 1 ? lists[0] : undefined;
   if (!pick) return out(JSON.stringify(data, null, 2));
-  out(table(pick[1] as Record<string, unknown>[]));
-  const extras = Object.entries(data).filter(([k, v]) => k !== pick[0] && v !== null && typeof v !== "object");
-  if (extras.length) err(extras.map(([k, v]) => `${k}: ${v}`).join("  "));
+  const rows = pick[1] as Record<string, unknown>[];
+  const shown = G.limit ? rows.slice(0, G.limit) : rows;
+  out(table(shown));
+  const d = data as Record<string, unknown>;
+  const total = typeof d.total_count === "number" ? d.total_count : typeof d.total === "number" ? d.total : rows.length;
+  const page = Number(d.page), pages = Number(d.total_pages);
+  if (pages > page) err(`\nShowing ${shown.length} of ${total} (page ${page} of ${pages}). Next: --page ${page + 1}`);
+  else if (shown.length < total) err(`\nShowing ${shown.length} of ${total}${total === rows.length && d.total_count === undefined && d.total === undefined ? " returned" : ""}. --limit 0 shows all.`);
 }
 
 // ---- help ----
@@ -271,7 +280,7 @@ Other:
   api <METHOD> <path> [--input]    call the REST API directly, e.g. bluejay api GET /v1/all-agents
   completion <zsh|bash>            shell completion script
 
-Global flags: --json, --jq <expr>, --yes, --help
+Global flags: --json, --jq <expr>, --limit <n> (table rows, default 30), --yes, --help
 Env: BLUEJAY_API_KEY, BLUEJAY_ORG_ID, BLUEJAY_MCP_URL (default ${MCP_URL})
 Examples:
   bluejay agent list
@@ -414,7 +423,7 @@ async function main() {
     const hits = (await tools(true)).filter((t) => !rest[0] || t.name.includes(rest[0].replace(/-/g, "_")));
     if (G.json || G.jq) return emit(hits);
     const w = Math.max(...hits.map((t) => t.name.length));
-    for (const t of hits.sort((a, b) => a.name.localeCompare(b.name))) out(`  ${dash(t.name).padEnd(w + 2)}${firstLine(t.description).slice(0, 100)}`);
+    for (const t of hits.sort((a, b) => a.name.localeCompare(b.name))) out(`  ${dash(t.name).padEnd(w + 2)}${summary(t.description)}`);
     return;
   }
   if (cmd === "api") return api(rest);
@@ -430,7 +439,7 @@ async function main() {
     const doWatch = rest.includes("--watch");
     if (G.help) return out(toolHelp(queue, "run") + "  --watch                 wait for the run, print results, exit 1 below --min-success-rate (default 100)\n");
     const args = parseArgs(rest.filter((a) => a !== "--watch"), queue);
-    await confirm(`queue simulation ${args.simulation_id}${args.digital_human_ids ? ` (${(args.digital_human_ids as unknown[]).length} digital humans)` : ""}, which places real conversations and spends credits`);
+    await confirm(`queue simulation ${args.simulation_id}${args.digital_human_ids ? ` (${(args.digital_human_ids as unknown[]).length} digital humans)` : ""}, places real calls and spends credits`);
     const queued = await call(queue.name, args);
     if (!doWatch) return emit(queued);
     err(`Queued run ${queued.simulation_run_id}${queued.run_url ? `  ${queued.run_url}` : ""}`);
@@ -445,7 +454,7 @@ async function main() {
   if (acts) {
     if (!rest[0] || !acts.has(rest[0])) {
       if (rest[0] && !G.help) err(`Unknown action "${rest[0]}" for ${cmd}.\n`);
-      return out(`bluejay ${cmd} <action>\n\n${[...acts].sort().map(([a, n]) => `  ${a.padEnd(14)}${firstLine(list.find((t) => t.name === n)?.description).slice(0, 100)}`).join("\n")}`);
+      return out(`bluejay ${cmd} <action>\n\n${[...acts].sort().map(([a, n]) => `  ${a.padEnd(14)}${summary(list.find((t) => t.name === n)?.description)}`).join("\n")}`);
     }
     name = acts.get(rest[0])!;
     label = `${cmd} ${rest[0]}`;
@@ -457,8 +466,10 @@ async function main() {
     return die(`Unknown command "${cmd}".${near.length ? ` Did you mean: ${near.join(", ")}?` : ""} Run \`bluejay help\`.`);
   }
   if (G.help) return void process.stdout.write(toolHelp(tool, label));
+  if (!tool.inputSchema.properties?.limit) G.limit = takeOpt(args, "limit", 30);
   const parsed = parseArgs(args, tool);
-  if (risky(tool)) await confirm(`run ${label} ${JSON.stringify(parsed)}`);
+  if (tool.inputSchema.properties?.page_size && parsed.page_size === undefined && G.limit) parsed.page_size = G.limit;
+  if (risky(tool)) await confirm(`${label} ${Object.entries(parsed).map(([k, v]) => `${dash(k)}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(" ")}`);
   emit(await call(tool.name, parsed));
 }
 
