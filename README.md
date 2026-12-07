@@ -1,24 +1,26 @@
 # bluejay
 
-Every Bluejay MCP tool as a command, plus one-command onboarding for your AI coding tools.
+Bluejay from the terminal. Every Bluejay MCP tool is a command, grouped as `bluejay <resource> <action>`.
 
 ```
 npm i -g bluejay-onboard
-bluejay login                         # or export BLUEJAY_API_KEY=bj_xxx
-bluejay tools                         # every command (one per MCP tool, always in sync)
-bluejay tools simulation              # filter
-bluejay get-agent --help              # options, types, required args
-bluejay get-agent 123                 # required args can be positional
-bluejay update-simulation 42 --max-call-duration 5
-bluejay create-digital-humans --json "$(cat dhs.json)"
-bluejay list-agents | jq '.agents[].name'
+bluejay login                          # browser login; CI: echo $KEY | bluejay login --with-token, or BLUEJAY_API_KEY
+bluejay agent list                     # table on a terminal, JSON when piped
+bluejay simulation get 40294 --json
+bluejay agent list --jq '.agents[].name'
+bluejay digital-human create --input @dhs.json
+bluejay run 40294 --watch --min-success-rate 80   # CI gate: exits 1 below the threshold
+bluejay watch 739510                   # follow an existing run
+bluejay api GET /v1/all-agents         # raw REST
+bluejay completion zsh > "${fpath[1]}/_bluejay"
 ```
 
-Commands come from the server's `tools/list`, so a new MCP tool is a new CLI command with no release.
-Flags are coerced from the tool's schema (numbers, booleans, comma lists or repeated flags for arrays, JSON for objects).
-Output is JSON on stdout; tool errors go to stderr with exit code 1.
+- Commands come from the server's `tools/list`, so a new MCP tool is a new command with no release. `bluejay tools` lists them flat; the flat names (`list-agents`) also work.
+- Flags are typed from each tool's schema: numbers, booleans, comma lists or repeated flags for arrays, JSON for objects. Required args can be positional. `--input` takes JSON, `@file` or `-` for stdin.
+- Commands that spend credits or can't be undone (queue, start, send, delete, release, end, merge, push) ask first, and need `--yes` when there is no terminal.
+- Errors go to stderr with exit code 1.
 
-Env: `BLUEJAY_API_KEY`, `BLUEJAY_ORG_ID` (workspace), `BLUEJAY_MCP_URL` (point at local or a preview).
+Env: `BLUEJAY_API_KEY`, `BLUEJAY_ORG_ID`, `BLUEJAY_MCP_URL` (point at local or a preview).
 
 ## Onboarding
 

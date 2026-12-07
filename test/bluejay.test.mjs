@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseArgs } from "../dist/bluejay.js";
+import { parseArgs, groupTools, risky } from "../dist/bluejay.js";
 
 const tool = {
   name: "update_simulation",
@@ -24,7 +24,23 @@ test("flags coerce by schema, positionals fill required", () => {
   );
 });
 
-test("--json merges and explicit false works", () => {
-  assert.deepEqual(parseArgs(["--json", '{"simulation_id":7}', "--enabled", "false"], tool), { simulation_id: 7, enabled: false });
+test("--input merges and explicit false works", () => {
+  assert.deepEqual(parseArgs(["--input", '{"simulation_id":7}', "--enabled", "false"], tool), { simulation_id: 7, enabled: false });
   assert.deepEqual(parseArgs(["--digital_human_ids", "[3]", "--simulation-id=1"], tool), { simulation_id: 1, digital_human_ids: [3] });
+});
+
+test("tools group into resource/action, singletons stay flat", () => {
+  const t = (name) => ({ name, inputSchema: {} });
+  const g = groupTools(["list_simulations", "get_simulation", "queue_simulation_run", "get_simulation_runs", "list_uptime_monitors_v2",
+    "get_uptime_monitor_v2", "get_uptime_monitor_series", "evaluate", "bulk_set_digital_human_simulations", "list_elevenlabs_branches", "merge_elevenlabs_branches"].map(t));
+  assert.deepEqual([...g.get("simulation")], [["list", "list_simulations"], ["get", "get_simulation"]]);
+  assert.deepEqual([...g.get("simulation-run")], [["queue", "queue_simulation_run"], ["get", "get_simulation_runs"]]);
+  assert.deepEqual([...g.get("uptime-monitor-v2")], [["list", "list_uptime_monitors_v2"], ["get", "get_uptime_monitor_v2"]]);
+  assert.deepEqual([...g.get("elevenlabs-branch").keys()], ["list", "merge"]);
+  assert.equal(g.size, 4);
+});
+
+test("credit-spending and irreversible tools need confirmation", () => {
+  assert.ok(risky({ name: "queue_simulation_run" }) && risky({ name: "delete_agent" }));
+  assert.ok(!risky({ name: "update_agent" }) && !risky({ name: "list_agents" }));
 });

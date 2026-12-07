@@ -1,38 +1,76 @@
 #!/usr/bin/env node
-// `bluejay <tool> [args]`: every Bluejay MCP tool as a CLI command, generated from the server's tools/list.
+// `bluejay`: every Bluejay MCP tool as a command (generated from the server's tools/list),
+// grouped gh-style as `bluejay <resource> <action>`, plus a few hand-written workflows.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
+import { spawnSync } from "node:child_process";
 import { MCP_URL } from "./const.js";
 import { questionHidden } from "./ui.js";
+import { browserLogin, refresh, type OAuth } from "./oauth.js";
 
 type Schema = { type?: string | string[]; anyOf?: Schema[]; items?: Schema; description?: string; enum?: unknown[]; default?: unknown };
-type Tool = { name: string; description?: string; inputSchema: { properties?: Record<string, Schema>; required?: string[] } };
+type Tool = {
+  name: string;
+  description?: string;
+  inputSchema: { properties?: Record<string, Schema>; required?: string[] };
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+};
+type Config = { apiKey?: string; orgId?: string; oauth?: OAuth };
 
 const DIR = path.join(os.homedir(), ".bluejay");
 const CONFIG = path.join(DIR, "config.json");
 const url = process.env.BLUEJAY_MCP_URL || MCP_URL;
 const cache = path.join(DIR, `tools-${Buffer.from(url).toString("base64url")}.json`);
 const readJson = (f: string) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return undefined; } };
-const config: { apiKey?: string; orgId?: string } = readJson(CONFIG) ?? {};
+const config: Config = readJson(CONFIG) ?? {};
+const save = () => { fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(CONFIG, JSON.stringify(config, null, 2), { mode: 0o600 }); fs.chmodSync(CONFIG, 0o600); };
 const die = (msg: string, code = 1): never => { process.stderr.write(msg + "\n"); process.exit(code); };
+const out = (s: string) => process.stdout.write(s + "\n");
+const err = (s: string) => process.stderr.write(s + "\n");
+
+// ---- global flags, stripped before a tool sees its args ----
+const G = { json: false, jq: undefined as string | undefined, yes: false, help: false };
+function takeGlobals(argv: string[]) {
+  const rest: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--json") G.json = true;
+    else if (a === "--yes" || a === "-y") G.yes = true;
+    else if (a === "--help" || a === "-h") G.help = true;
+    else if (a === "--jq") G.jq = argv[++i] ?? die("--jq needs an expression");
+    else if (a.startsWith("--jq=")) G.jq = a.slice(5);
+    else rest.push(a);
+  }
+  return rest;
+}
+
+// ---- auth: env key > saved key > browser-login token (refreshed when near expiry) ----
+async function authHeaders(): Promise<Record<string, string>> {
+  const org = process.env.BLUEJAY_ORG_ID || config.orgId;
+  const base: Record<string, string> = org ? { "X-Organization-Id": org } : {};
+  const key = process.env.BLUEJAY_API_KEY || config.apiKey;
+  if (key) return { ...base, "X-API-Key": key };
+  if (config.oauth) {
+    if (config.oauth.expires_at - 60_000 < Date.now()) {
+      config.oauth = await refresh(config.oauth).catch(() => die("Session expired. Run `bluejay login`."));
+      save();
+    }
+    return { ...base, Authorization: `Bearer ${config.oauth.access_token}` };
+  }
+  return die("Not logged in. Run `bluejay login` (or set BLUEJAY_API_KEY).");
+}
 
 async function rpc(method: string, params: object) {
-  const key = process.env.BLUEJAY_API_KEY || config.apiKey;
-  if (!key) die("Not logged in. Run `bluejay login` or set BLUEJAY_API_KEY.");
-  const org = process.env.BLUEJAY_ORG_ID || config.orgId;
   const res = await fetch(url, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      "X-API-Key": key!,
-      ...(org ? { "X-Organization-Id": org } : {}),
-    },
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(await authHeaders()) },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    redirect: "error", // never resend the key to a redirect target
+    redirect: "error", // never resend credentials to a redirect target
   });
   const body = await res.text();
+  if (res.status === 401) die("Unauthorized. Run `bluejay login` or check BLUEJAY_API_KEY.");
   if (!res.ok) die(`HTTP ${res.status}: ${body.slice(0, 500)}`);
   // stateless streamable-http answers with either plain JSON or one SSE `data:` event
   const raw = res.headers.get("content-type")?.includes("event-stream")
@@ -52,6 +90,15 @@ async function tools(fresh = false): Promise<Tool[]> {
   return tools;
 }
 
+// call a tool and return its parsed text payload (throws on isError)
+async function call(name: string, args: object) {
+  const r = await rpc("tools/call", { name, arguments: args });
+  const text = (r.content ?? []).filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("\n");
+  if (r.isError) die(text || `${name} failed`);
+  try { return JSON.parse(text); } catch { return text || r.structuredContent; }
+}
+
+// ---- schema-driven args ----
 const typeOf = (s: Schema = {}): string => {
   const t = Array.isArray(s.type) ? s.type.find((x) => x !== "null") : s.type;
   return t ?? s.anyOf?.map(typeOf).find((x) => x !== "null") ?? "string";
@@ -76,7 +123,11 @@ export function coerce(v: string, s: Schema | undefined): unknown {
   return v;
 }
 
-// --flag value | --flag=value | bare --flag (boolean) | repeated --flag (array) | positionals fill required params
+const readInput = (v: string) =>
+  JSON.parse(v === "-" ? fs.readFileSync(0, "utf8") : v.startsWith("@") ? fs.readFileSync(v.slice(1), "utf8") : v);
+
+// --flag value | --flag=value | bare --flag (boolean) | repeated --flag (array) | --input JSON|@file|-
+// | positionals fill required params in order
 export function parseArgs(argv: string[], tool: Tool) {
   const props = tool.inputSchema.properties ?? {};
   const find = (k: string) =>
@@ -87,7 +138,7 @@ export function parseArgs(argv: string[], tool: Tool) {
     const a = argv[i];
     if (!a.startsWith("--")) { positional.push(a); continue; }
     let [k, v] = a.slice(2).split(/=(.*)/s);
-    if (k === "json") { Object.assign(args, JSON.parse(v ?? argv[++i])); continue; }
+    if (k === "input") { Object.assign(args, readInput(v ?? argv[++i] ?? die("--input needs JSON, @file or -"))); continue; }
     const name = find(k);
     const s = props[name];
     if (v === undefined) v = typeOf(s) === "boolean" && !/^(true|false)$/.test(argv[i + 1] ?? "") ? "true" : argv[++i];
@@ -101,78 +152,303 @@ export function parseArgs(argv: string[], tool: Tool) {
   return args;
 }
 
-function toolHelp(t: Tool) {
+// ---- noun-verb grouping: list_simulations / get_simulation -> `simulation list|get` ----
+// A tool joins a group when another tool shares its resource; the rest stay flat commands.
+export function groupTools(list: Tool[]) {
+  const rest = (n: string) => n.slice(n.indexOf("_") + 1);
+  const singular = (r: string) => (/(ch|sh|x)es(_v\d+)?$/.test(r) ? r.replace(/es(_v\d+)?$/, "$1") : r.replace(/([^s])s(_v\d+)?$/, "$1$2"));
+  const named = list.filter((t) => t.name.includes("_"));
+  const rests = new Set([...named.map((t) => rest(t.name)), ...named.filter((t) => t.name.startsWith("list_")).map((t) => singular(rest(t.name)))]);
+  const byRes = new Map<string, Map<string, string>>();
+  for (const t of list) {
+    if (!t.name.includes("_")) continue;
+    const verb = t.name.split("_")[0];
+    const r = rest(t.name);
+    const sing = singular(r);
+    const res = dash(verb === "list" || rests.has(sing) ? sing : r);
+    if (!byRes.has(res)) byRes.set(res, new Map());
+    byRes.get(res)!.set(verb, t.name);
+  }
+  return new Map([...byRes].filter(([, acts]) => acts.size > 1));
+}
+
+// Ask before anything that spends credits, reaches the customer's agent, or can't be undone.
+export const risky = (t: Tool) => /^(delete|release|end|merge|push|queue|start|send)_/.test(t.name);
+
+async function confirm(what: string) {
+  if (G.yes) return;
+  if (!process.stdin.isTTY) die(`Refusing to ${what} without --yes (no terminal to confirm).`);
+  const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+  const a = await new Promise<string>((r) => rl.question(`${what[0].toUpperCase()}${what.slice(1)}? [y/N] `, r));
+  rl.close();
+  if (!/^y(es)?$/i.test(a.trim())) die("Cancelled.");
+}
+
+// ---- output: tables for lists on a terminal, JSON when piped or --json, jq filter with --jq ----
+function table(rows: Record<string, unknown>[]) {
+  if (!rows.length) return "(none)";
+  const scalar = (v: unknown) => v === null || ["string", "number", "boolean"].includes(typeof v);
+  const keys = [...new Set(rows.slice(0, 20).flatMap((r) => Object.keys(r).filter((k) => scalar(r[k]))))];
+  keys.sort((a, b) => (a === "id" ? -1 : b === "id" ? 1 : a === "name" ? -1 : b === "name" ? 1 : 0));
+  const cell = (v: unknown) => (v === null || v === undefined ? "" : String(v).replace(/\s+/g, " "));
+  const width = process.stdout.columns || 120;
+  const cols: { k: string; w: number }[] = [];
+  let used = 0;
+  for (const k of keys) {
+    const w = Math.min(48, Math.max(k.length, ...rows.map((r) => cell(r[k]).length)));
+    if (used + w > width && cols.length) break;
+    cols.push({ k, w });
+    used += w + 2;
+  }
+  const fit = (s: string, w: number) => (s.length > w ? s.slice(0, w - 1) + "…" : s.padEnd(w));
+  return [cols.map((c) => fit(c.k.toUpperCase(), c.w)).join("  "), ...rows.map((r) => cols.map((c) => fit(cell(r[c.k]), c.w)).join("  "))].join("\n").replace(/ +$/gm, "");
+}
+
+function emit(data: unknown) {
+  if (G.jq) {
+    const r = spawnSync("jq", ["-r", G.jq], { input: JSON.stringify(data), stdio: ["pipe", "inherit", "inherit"] });
+    if (r.error) die("--jq needs jq installed (brew install jq).");
+    process.exit(r.status ?? 1);
+  }
+  if (G.json || !process.stdout.isTTY || typeof data !== "object" || data === null) {
+    return out(typeof data === "string" ? data : JSON.stringify(data, null, 2));
+  }
+  const lists = Object.entries(data).filter(([, v]) => Array.isArray(v) && v.every((x) => x && typeof x === "object" && !Array.isArray(x)));
+  if (Array.isArray(data)) return out(table(data as Record<string, unknown>[]));
+  const full = lists.filter(([, v]) => (v as unknown[]).length);
+  const pick = full.length === 1 ? full[0] : !full.length && lists.length === 1 ? lists[0] : undefined;
+  if (!pick) return out(JSON.stringify(data, null, 2));
+  out(table(pick[1] as Record<string, unknown>[]));
+  const extras = Object.entries(data).filter(([k, v]) => k !== pick[0] && v !== null && typeof v !== "object");
+  if (extras.length) err(extras.map(([k, v]) => `${k}: ${v}`).join("  "));
+}
+
+// ---- help ----
+function toolHelp(t: Tool, cmd: string) {
   const req = new Set(t.inputSchema.required ?? []);
   const props = Object.entries(t.inputSchema.properties ?? {});
   const pos = [...req].map((r) => `<${dash(r)}>`).join(" ");
-  let out = `bluejay ${dash(t.name)} ${pos}${props.length > req.size ? " [options]" : ""}\n\n${(t.description ?? "").trim()}\n`;
-  if (props.length) out += "\nOptions:\n";
-  for (const [k, s] of props) {
-    const t2 = typeOf(s) + (typeOf(s) === "array" ? ` of ${typeOf(itemsOf(s))}` : "");
-    const extra = [req.has(k) ? "required" : "", s.enum ? `one of ${s.enum.join("|")}` : "", s.default !== undefined && s.default !== null ? `default ${JSON.stringify(s.default)}` : ""].filter(Boolean).join(", ");
-    out += `  --${dash(k)} <${t2}>${extra ? `  (${extra})` : ""}\n`;
-    if (s.description) out += `      ${s.description.trim().replace(/\n/g, "\n      ")}\n`;
+  let s = `bluejay ${cmd} ${pos}${props.length > req.size ? " [options]" : ""}\n\n${(t.description ?? "").trim()}\n`;
+  if (props.length) s += "\nOptions:\n";
+  for (const [k, p] of props) {
+    const ty = typeOf(p) + (typeOf(p) === "array" ? ` of ${typeOf(itemsOf(p))}` : "");
+    const extra = [req.has(k) ? "required" : "", p.enum ? `one of ${p.enum.join("|")}` : "", p.default !== undefined && p.default !== null ? `default ${JSON.stringify(p.default)}` : ""].filter(Boolean).join(", ");
+    s += `  --${dash(k)} <${ty}>${extra ? `  (${extra})` : ""}\n`;
+    if (p.description) s += `      ${p.description.trim().replace(/\n/g, "\n      ")}\n`;
   }
-  out += "\n  --json '<object>'  pass arguments as JSON (merged with flags)\n";
-  return out;
+  s += `\nGlobal:\n  --input <json|@file|->  arguments as JSON (merged with flags)\n  --json  --jq <expr>     JSON output, optionally filtered with jq\n`;
+  if (risky(t)) s += "  --yes                   skip the confirmation prompt (required when not on a terminal)\n";
+  return s;
 }
 
-const HELP = `Usage: bluejay <command> [args] [--flags]
+const HELP = (groups: Map<string, Map<string, string>>) => `Bluejay from the terminal. Every MCP tool is a command.
 
-  bluejay login                 save your API key (or set BLUEJAY_API_KEY)
-  bluejay logout                forget the saved key
-  bluejay tools [filter]        list every command (one per MCP tool)
-  bluejay <command> --help      show a command's options
-  bluejay <command> ...         run it; prints JSON
+Usage: bluejay <resource> <action> [args] [--flags]
 
-Env: BLUEJAY_API_KEY, BLUEJAY_ORG_ID (workspace), BLUEJAY_MCP_URL (default ${MCP_URL})
-First-time setup of MCP + skills in your coding tools: npx bluejay-onboard
+Resources:
+${[...groups].sort(([a], [b]) => a.localeCompare(b)).map(([g, a]) => `  ${g.padEnd(26)}${[...a.keys()].sort().join(", ")}`).join("\n")}
+
+Workflows:
+  run <simulation-id> [--watch]    queue a run; --watch waits and exits 1 if it fails
+  watch <run-id>                   follow a run to the end, print results, exit 1 if it fails
+
+Other:
+  login [--with-token]             log in in the browser, or pipe an API key on stdin
+  logout                           forget saved credentials
+  auth status | auth token         show who you are logged in as | print the credential
+  tools [filter] [--json]          every command, flat (schemas with --json)
+  api <METHOD> <path> [--input]    call the REST API directly, e.g. bluejay api GET /v1/all-agents
+  completion <zsh|bash>            shell completion script
+
+Global flags: --json, --jq <expr>, --yes, --help
+Env: BLUEJAY_API_KEY, BLUEJAY_ORG_ID, BLUEJAY_MCP_URL (default ${MCP_URL})
+Examples:
+  bluejay agent list
+  bluejay simulation get 40294 --json
+  bluejay run 40294 --watch --min-success-rate 80
+  bluejay digital-human create --input @dhs.json
 `;
 
-function print(result: { content?: { type: string; text?: string }[]; structuredContent?: unknown; isError?: boolean }) {
-  const text = (result.content ?? []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
-  let out = text;
-  try { out = JSON.stringify(JSON.parse(text), null, 2); } catch {
-    if (!text && result.structuredContent !== undefined) out = JSON.stringify(result.structuredContent, null, 2);
+// ---- workflows ----
+async function watch(runId: string, opts: { min: number; interval: number; timeout: number }) {
+  const deadline = Date.now() + opts.timeout * 60_000;
+  let run: Record<string, any> = {};
+  for (;;) {
+    run = (await call("get_simulation_results", { simulation_run_id: runId, limit: 1 })).simulation_run ?? {};
+    const line = `${run.status ?? "?"}  ${run.tests_completed ?? 0}/${run.total_tests ?? "?"} done  ${run.tests_passed ?? 0} passed  ${run.eval_failed ?? 0} failed evals  ${run.tests_failed ?? 0} errors`;
+    process.stderr.write(process.stderr.isTTY ? `\r\x1b[2K${line}` : line + "\n");
+    if (run.status !== "RUNNING") break;
+    if (Date.now() > deadline) { err(""); die(`Timed out after ${opts.timeout} min. Run \`bluejay watch ${runId}\` to keep following.`); }
+    await new Promise((r) => setTimeout(r, opts.interval * 1000));
   }
-  (result.isError ? process.stderr : process.stdout).write(out + "\n");
-  if (result.isError) process.exit(1);
+  if (process.stderr.isTTY) err("");
+  const rows: Record<string, any>[] = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = (await call("get_simulation_results", { simulation_run_id: runId, limit: 100, offset })).simulation_results ?? [];
+    rows.push(...page);
+    if (page.length < 100) break;
+  }
+  const rate = run.success_rate ?? (run.total_tests ? (100 * (run.tests_passed ?? 0)) / run.total_tests : 0);
+  if (G.json || G.jq || !process.stdout.isTTY) emit({ simulation_run: run, simulation_results: rows });
+  else {
+    out(table(rows.map((r) => {
+      const e = r.evaluations?.[0] ?? {};
+      return { id: r.id, digital_human: r.digital_human_id, persona: r.persona_name, status: r.status, secs: r.duration, goal: e.goal_success === undefined ? "" : e.goal_success ? "pass" : "FAIL", reason: e.goal_reasoning ?? r.error_message };
+    })));
+    out(`\n${run.tests_passed ?? 0}/${run.total_tests ?? 0} passed (${rate.toFixed(1)}%)  ${run.run_url ?? ""}`);
+  }
+  if (rate < opts.min) die(`Success rate ${rate.toFixed(1)}% is below ${opts.min}%.`);
 }
 
+function takeOpt(argv: string[], name: string, dflt: number) {
+  const i = argv.findIndex((a) => a === `--${name}` || a.startsWith(`--${name}=`));
+  if (i === -1) return dflt;
+  const v = argv[i].includes("=") ? argv[i].split("=")[1] : argv[i + 1];
+  argv.splice(i, argv[i].includes("=") ? 1 : 2);
+  return Number.isNaN(Number(v)) ? die(`--${name} needs a number`) : Number(v);
+}
+
+async function api(argv: string[]) {
+  const [method = "GET", p] = argv[0]?.startsWith("/") ? ["GET", argv[0]] : argv;
+  if (!p?.startsWith("/")) die("Usage: bluejay api <METHOD> </path> [--input <json|@file|->]");
+  const i = argv.indexOf("--input");
+  const body = i === -1 ? undefined : JSON.stringify(readInput(argv[i + 1] ?? die("--input needs a value")));
+  const target = new URL(p, new URL(url).origin);
+  if (target.origin !== new URL(url).origin) die("Path must stay on the Bluejay API host.");
+  const res = await fetch(target, { method: method.toUpperCase(), headers: { "Content-Type": "application/json", ...(await authHeaders()) }, body, redirect: "error" });
+  const text = await res.text();
+  let data: unknown = text;
+  try { data = JSON.parse(text); } catch {}
+  if (!res.ok) die(`HTTP ${res.status}: ${typeof data === "string" ? data.slice(0, 500) : JSON.stringify(data, null, 2)}`);
+  emit(data);
+}
+
+// Levenshtein distance, for "did you mean"
+const edits = (a: string, b: string) => {
+  let prev = [...Array(b.length + 1).keys()];
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+};
+
+const BUILTINS = ["run", "watch", "login", "logout", "auth", "tools", "api", "completion", "help"];
+
+function complete(words: string[], list: Tool[]) {
+  const groups = groupTools(list);
+  if (words.length <= 1) return [...BUILTINS, ...groups.keys(), ...list.map((t) => dash(t.name))];
+  const acts = groups.get(words[0]);
+  if (acts && words.length === 2) return [...acts.keys()];
+  const name = acts?.get(words[1]) ?? words[0].replace(/-/g, "_");
+  const t = list.find((x) => x.name === name);
+  return [...Object.keys(t?.inputSchema.properties ?? {}).map((k) => `--${dash(k)}`), "--input", "--json", "--jq", "--yes", "--help"];
+}
+
+const COMPLETION: Record<string, string> = {
+  zsh: `#compdef bluejay\n_bluejay() { compadd -- \${(f)"$(bluejay __complete \${words[2,CURRENT]} 2>/dev/null)"} }\ncompdef _bluejay bluejay\n`,
+  bash: `_bluejay() { COMPREPLY=($(compgen -W "$(bluejay __complete "\${COMP_WORDS[@]:1:COMP_CWORD}" 2>/dev/null)" -- "\${COMP_WORDS[COMP_CWORD]}")); }\ncomplete -F _bluejay bluejay\n`,
+};
+
+// ---- entry ----
 async function main() {
-  const [cmd, ...rest] = process.argv.slice(2);
-  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return void process.stdout.write(HELP);
-  if (cmd === "--version" || cmd === "-v") return void process.stdout.write(`${readJson(new URL("../package.json", import.meta.url).pathname)?.version ?? "?"}\n`);
+  const raw = process.argv.slice(2);
+  // plain names only: bash's compgen -W would expand $(...) in a server-supplied name
+  if (raw[0] === "__complete") return out(complete(raw.slice(1), readJson(cache)?.tools ?? []).filter((w) => /^[\w-]+$/.test(w)).join("\n"));
+  const argv = takeGlobals(raw);
+  const [cmd, ...rest] = argv;
+  if (cmd === "--version" || cmd === "-v") return out(readJson(new URL("../package.json", import.meta.url).pathname)?.version ?? "?");
+  if (cmd === "completion") return void process.stdout.write(COMPLETION[rest[0]] ?? die("Usage: bluejay completion <zsh|bash>\n  zsh:  bluejay completion zsh > \"${fpath[1]}/_bluejay\"\n  bash: echo 'source <(bluejay completion bash)' >> ~/.bashrc"));
 
   if (cmd === "login") {
-    const key = rest[0] || process.env.BLUEJAY_API_KEY ||
-      (process.stdin.isTTY ? (await questionHidden("Bluejay API key (app.getbluejay.ai/settings/api-keys): ")).trim() : "");
-    if (!key) die("No key given.");
-    process.env.BLUEJAY_API_KEY = key;
-    await tools(true); // verifies the key
-    fs.mkdirSync(DIR, { recursive: true });
-    fs.writeFileSync(CONFIG, JSON.stringify({ ...config, apiKey: key }, null, 2), { mode: 0o600 });
-    fs.chmodSync(CONFIG, 0o600);
-    return void process.stdout.write(`Logged in. Key saved to ${CONFIG}\n`);
+    if (rest.includes("--with-token")) {
+      const key = fs.readFileSync(0, "utf8").trim() || die("No key on stdin. Usage: echo $KEY | bluejay login --with-token");
+      process.env.BLUEJAY_API_KEY = key;
+      await tools(true); // verifies the key
+      Object.assign(config, { apiKey: key, oauth: undefined });
+    } else {
+      if (process.env.BLUEJAY_API_KEY) err("Note: BLUEJAY_API_KEY is set and takes precedence over the browser login.");
+      config.oauth = await browserLogin(url);
+      delete config.apiKey;
+      save();
+      await tools(true); // verifies the token
+    }
+    save();
+    return out("Logged in.");
   }
   if (cmd === "logout") {
-    fs.writeFileSync(CONFIG, JSON.stringify({ ...config, apiKey: undefined }, null, 2), { mode: 0o600 });
-    return void process.stdout.write("Logged out.\n");
+    delete config.apiKey;
+    delete config.oauth;
+    save();
+    return out("Logged out.");
   }
-  if (cmd === "tools") {
-    const list = (await tools(true)).filter((t) => !rest[0] || t.name.includes(rest[0].replace(/-/g, "_")));
-    const w = Math.max(...list.map((t) => t.name.length));
-    for (const t of list.sort((a, b) => a.name.localeCompare(b.name)))
-      process.stdout.write(`  ${dash(t.name).padEnd(w + 2)}${firstLine(t.description).slice(0, 100)}\n`);
+  if (cmd === "auth") {
+    const source = process.env.BLUEJAY_API_KEY ? "BLUEJAY_API_KEY" : config.apiKey ? `API key in ${CONFIG}` : config.oauth ? "browser login" : "";
+    if (!source) die("Not logged in. Run `bluejay login`.");
+    const h = await authHeaders();
+    if (rest[0] === "token") return out(h["X-API-Key"] ?? h.Authorization.slice(7));
+    if (rest[0] !== "status") die("Usage: bluejay auth <status|token>");
+    const { workspaces = [] } = await call("list_workspaces", {});
+    if (G.json || G.jq) return emit({ source, url, org: h["X-Organization-Id"] ?? null, workspaces });
+    out(`Logged in to ${url}\n  via ${source}${h["X-API-Key"] ? ` (${h["X-API-Key"].slice(0, 6)}…)` : ""}\n  workspaces: ${workspaces.map((w: { name: string; is_default?: boolean }) => w.name + (w.is_default ? " (default)" : "")).join(", ")}`);
     return;
   }
 
-  const name = cmd.replace(/-/g, "_");
-  let tool = (await tools()).find((t) => t.name === name);
-  tool ??= (await tools(true)).find((t) => t.name === name);
-  if (!tool) die(`Unknown command "${cmd}". Run \`bluejay tools\` to see them all.`);
-  if (rest.includes("--help") || rest.includes("-h")) return void process.stdout.write(toolHelp(tool!));
-  print(await rpc("tools/call", { name, arguments: parseArgs(rest, tool!) }));
+  const list = await tools();
+  const groups = groupTools(list);
+  if (!cmd || cmd === "help") return void process.stdout.write(HELP(groups));
+
+  if (cmd === "tools") {
+    const hits = (await tools(true)).filter((t) => !rest[0] || t.name.includes(rest[0].replace(/-/g, "_")));
+    if (G.json || G.jq) return emit(hits);
+    const w = Math.max(...hits.map((t) => t.name.length));
+    for (const t of hits.sort((a, b) => a.name.localeCompare(b.name))) out(`  ${dash(t.name).padEnd(w + 2)}${firstLine(t.description).slice(0, 100)}`);
+    return;
+  }
+  if (cmd === "api") return api(rest);
+  if (cmd === "watch" || cmd === "run") {
+    const min = takeOpt(rest, "min-success-rate", 100);
+    const interval = takeOpt(rest, "interval", 5);
+    const timeout = takeOpt(rest, "timeout", 60);
+    if (cmd === "watch") {
+      if (G.help || !rest[0]) return out("Usage: bluejay watch <run-id> [--min-success-rate 100] [--interval 5] [--timeout 60]");
+      return watch(rest[0], { min, interval, timeout });
+    }
+    const queue = list.find((t) => t.name === "queue_simulation_run") ?? die("This server has no queue_simulation_run tool.");
+    const doWatch = rest.includes("--watch");
+    if (G.help) return out(toolHelp(queue, "run") + "  --watch                 wait for the run, print results, exit 1 below --min-success-rate (default 100)\n");
+    const args = parseArgs(rest.filter((a) => a !== "--watch"), queue);
+    await confirm(`queue simulation ${args.simulation_id}${args.digital_human_ids ? ` (${(args.digital_human_ids as unknown[]).length} digital humans)` : ""}, which places real conversations and spends credits`);
+    const queued = await call(queue.name, args);
+    if (!doWatch) return emit(queued);
+    err(`Queued run ${queued.simulation_run_id}${queued.run_url ? `  ${queued.run_url}` : ""}`);
+    return watch(String(queued.simulation_run_id), { min, interval, timeout });
+  }
+
+  // `<resource> <action>` or a flat tool name
+  const acts = groups.get(cmd);
+  let label = cmd;
+  let name = cmd.replace(/-/g, "_");
+  let args = rest;
+  if (acts) {
+    if (!rest[0] || !acts.has(rest[0])) {
+      if (rest[0] && !G.help) err(`Unknown action "${rest[0]}" for ${cmd}.\n`);
+      return out(`bluejay ${cmd} <action>\n\n${[...acts].sort().map(([a, n]) => `  ${a.padEnd(14)}${firstLine(list.find((t) => t.name === n)?.description).slice(0, 100)}`).join("\n")}`);
+    }
+    name = acts.get(rest[0])!;
+    label = `${cmd} ${rest[0]}`;
+    args = rest.slice(1);
+  }
+  let tool = list.find((t) => t.name === name) ?? (await tools(true)).find((t) => t.name === name);
+  if (!tool) {
+    const near = [...BUILTINS, ...groups.keys(), ...list.map((t) => dash(t.name))].filter((n) => n.includes(cmd) || edits(n, cmd) <= 2).slice(0, 5);
+    return die(`Unknown command "${cmd}".${near.length ? ` Did you mean: ${near.join(", ")}?` : ""} Run \`bluejay help\`.`);
+  }
+  if (G.help) return void process.stdout.write(toolHelp(tool, label));
+  const parsed = parseArgs(args, tool);
+  if (risky(tool)) await confirm(`run ${label} ${JSON.stringify(parsed)}`);
+  emit(await call(tool.name, parsed));
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname))
