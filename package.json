@@ -1,6 +1,6 @@
 {
   "name": "bluejay-onboard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Bluejay CLI: every Bluejay MCP tool as a command, plus one-command onboarding for your AI coding tools.",
   "type": "module",
   "bin": {
