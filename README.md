@@ -1,21 +1,39 @@
 # bluejay
 
+Every Bluejay MCP tool as a command, plus one-command onboarding for your AI coding tools.
+
+```
+npm i -g bluejay-onboard
+bluejay login                         # or export BLUEJAY_API_KEY=bj_xxx
+bluejay tools                         # every command (one per MCP tool, always in sync)
+bluejay tools simulation              # filter
+bluejay get-agent --help              # options, types, required args
+bluejay get-agent 123                 # required args can be positional
+bluejay update-simulation 42 --max-call-duration 5
+bluejay create-digital-humans --json "$(cat dhs.json)"
+bluejay list-agents | jq '.agents[].name'
+```
+
+Commands come from the server's `tools/list`, so a new MCP tool is a new CLI command with no release.
+Flags are coerced from the tool's schema (numbers, booleans, comma lists or repeated flags for arrays, JSON for objects).
+Output is JSON on stdout; tool errors go to stderr with exit code 1.
+
+Env: `BLUEJAY_API_KEY`, `BLUEJAY_ORG_ID` (workspace), `BLUEJAY_MCP_URL` (point at local or a preview).
+
+## Onboarding
+
 One command to wire Bluejay into your AI coding tools and run your first simulation.
 
 ```
-npx bluejay
+npx bluejay-onboard bj_xxx
 ```
 
-Or non-interactively:
-
-```
-BLUEJAY_API_KEY=bj_xxx npx bluejay
-```
+The key can come from (in precedence order) `BLUEJAY_API_KEY`, `--api-key bj_xxx`, a positional arg, or an interactive prompt.
 
 Dry run — see the full flow (detection, bars, picker) without installing, wiring, or launching anything:
 
 ```
-npx bluejay --dry-run        # also: --dry, -n, or BLUEJAY_DRY_RUN=1
+npx bluejay-onboard --dry-run        # also: --dry, -n, or BLUEJAY_DRY_RUN=1
 ```
 
 ## What it does
@@ -40,6 +58,7 @@ open the live run.
 ```
 npm install
 npm run dev      # run from source (node --experimental-strip-types)
-npm run build    # bundle to dist/cli.js
-node dist/cli.js
+npm run build    # bundle to dist/cli.js and dist/bluejay.js
+npm test
+node dist/bluejay.js tools
 ```
