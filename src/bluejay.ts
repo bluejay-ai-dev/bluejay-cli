@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { MCP_URL } from "./const.js";
 import { questionHidden } from "./ui.js";
 import { browserLogin, refresh, type OAuth } from "./oauth.js";
@@ -84,7 +85,13 @@ async function rpc(method: string, params: object) {
 async function tools(fresh = false): Promise<Tool[]> {
   const hit = readJson(cache);
   if (!fresh && hit && Date.now() - hit.at < 3600_000) return hit.tools;
-  const { tools } = await rpc("tools/list", {});
+  const tools: Tool[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await rpc("tools/list", cursor ? { cursor } : {});
+    tools.push(...page.tools);
+    cursor = page.nextCursor;
+  } while (cursor);
   fs.mkdirSync(DIR, { recursive: true });
   fs.writeFileSync(cache, JSON.stringify({ at: Date.now(), tools }));
   return tools;
@@ -110,11 +117,15 @@ const firstLine = (s = "") => s.trim().split("\n")[0];
 export function coerce(v: string, s: Schema | undefined): unknown {
   const t = typeOf(s);
   if (t === "integer" || t === "number") {
-    const n = Number(v);
+    const n = v.trim() ? Number(v) : NaN;
     if (Number.isNaN(n)) die(`Expected a number, got "${v}"`);
     return n;
   }
-  if (t === "boolean") return !["false", "0", "no"].includes(v.toLowerCase());
+  if (t === "boolean") {
+    if (/^(true|1|yes)$/i.test(v)) return true;
+    if (/^(false|0|no)$/i.test(v)) return false;
+    die(`Expected true or false, got "${v}"`);
+  }
   if (t === "array") {
     if (v.trim().startsWith("[")) return JSON.parse(v);
     return v.split(",").map((x) => coerce(x.trim(), itemsOf(s)));
@@ -141,7 +152,7 @@ export function parseArgs(argv: string[], tool: Tool) {
     if (k === "input") { Object.assign(args, readInput(v ?? argv[++i] ?? die("--input needs JSON, @file or -"))); continue; }
     const name = find(k);
     const s = props[name];
-    if (v === undefined) v = typeOf(s) === "boolean" && !/^(true|false)$/.test(argv[i + 1] ?? "") ? "true" : argv[++i];
+    if (v === undefined) v = typeOf(s) === "boolean" && !/^(true|false|1|0|yes|no)$/i.test(argv[i + 1] ?? "") ? "true" : argv[++i];
     if (v === undefined) die(`--${k} needs a value`);
     const val = coerce(v, s);
     args[name] = typeOf(s) === "array" && Array.isArray(args[name]) ? [...(args[name] as unknown[]), ...(val as unknown[])] : val;
@@ -305,7 +316,7 @@ function takeOpt(argv: string[], name: string, dflt: number) {
   if (i === -1) return dflt;
   const v = argv[i].includes("=") ? argv[i].split("=")[1] : argv[i + 1];
   argv.splice(i, argv[i].includes("=") ? 1 : 2);
-  return Number.isNaN(Number(v)) ? die(`--${name} needs a number`) : Number(v);
+  return !v?.trim() || Number.isNaN(Number(v)) ? die(`--${name} needs a number`) : Number(v);
 }
 
 async function api(argv: string[]) {
@@ -358,7 +369,7 @@ async function main() {
   if (raw[0] === "__complete") return out(complete(raw.slice(1), readJson(cache)?.tools ?? []).filter((w) => /^[\w-]+$/.test(w)).join("\n"));
   const argv = takeGlobals(raw);
   const [cmd, ...rest] = argv;
-  if (cmd === "--version" || cmd === "-v") return out(readJson(new URL("../package.json", import.meta.url).pathname)?.version ?? "?");
+  if (cmd === "--version" || cmd === "-v") return out(readJson(fileURLToPath(new URL("../package.json", import.meta.url)))?.version ?? "?");
   if (cmd === "completion") return void process.stdout.write(COMPLETION[rest[0]] ?? die("Usage: bluejay completion <zsh|bash>\n  zsh:  bluejay completion zsh > \"${fpath[1]}/_bluejay\"\n  bash: echo 'source <(bluejay completion bash)' >> ~/.bashrc"));
 
   if (cmd === "login") {
@@ -451,5 +462,5 @@ async function main() {
   emit(await call(tool.name, parsed));
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname))
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)))
   main().catch((e) => die(e instanceof Error ? e.message : String(e)));

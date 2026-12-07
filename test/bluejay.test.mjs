@@ -44,3 +44,8 @@ test("credit-spending and irreversible tools need confirmation", () => {
   assert.ok(risky({ name: "queue_simulation_run" }) && risky({ name: "delete_agent" }));
   assert.ok(!risky({ name: "update_agent" }) && !risky({ name: "list_agents" }));
 });
+
+test("boolean literals 0/no consume the value, not a positional", () => {
+  assert.deepEqual(parseArgs(["5", "--enabled", "no"], tool), { simulation_id: 5, enabled: false });
+  assert.deepEqual(parseArgs(["--enabled", "0", "6"], tool), { simulation_id: 6, enabled: false });
+});
