@@ -3,7 +3,7 @@
 Bluejay from the terminal. Every Bluejay MCP tool is a command, grouped as `bluejay <resource> <action>`.
 
 ```
-npm i -g bluejay-onboard
+npm i -g bluejay-cli
 bluejay login                          # browser login; CI: echo $KEY | bluejay login --with-token, or BLUEJAY_API_KEY
 bluejay agent list                     # table on a terminal, JSON when piped
 bluejay simulation get 40294 --json
