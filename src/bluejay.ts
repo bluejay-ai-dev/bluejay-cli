@@ -118,6 +118,7 @@ export const summary = (s = "", w = 80) => {
 };
 
 export function coerce(v: string, s: Schema | undefined): unknown {
+  if (v.startsWith("@") && fs.existsSync(v.slice(1))) v = fs.readFileSync(v.slice(1), "utf8");
   const t = typeOf(s);
   if (t === "integer" || t === "number") {
     const n = v.trim() ? Number(v) : NaN;
@@ -178,6 +179,14 @@ export function catalog(list: Tool[]) {
     .sort((a, b) => a.command.localeCompare(b.command));
 }
 
+// Tools whose generated name reads wrong as a command.
+const RENAME: Record<string, [string, string]> = {
+  get_simulation_runs: ["simulation-run", "list"],
+  get_simulation_results: ["simulation-run", "results"],
+  get_simulation_result: ["simulation-run", "result"],
+  get_simulation_transcript: ["simulation-run", "transcript"],
+};
+
 export function groupTools(list: Tool[]) {
   const rest = (n: string) => n.slice(n.indexOf("_") + 1);
   const singular = (r: string) => (/(ch|sh|x)es(_v\d+)?$/.test(r) ? r.replace(/es(_v\d+)?$/, "$1") : r.replace(/([^s])s(_v\d+)?$/, "$1$2"));
@@ -189,9 +198,9 @@ export function groupTools(list: Tool[]) {
     const verb = t.name.split("_")[0];
     const r = rest(t.name);
     const sing = singular(r);
-    const res = dash(verb === "list" || rests.has(sing) ? sing : r);
+    const [res, act] = RENAME[t.name] ?? [dash(verb === "list" || rests.has(sing) ? sing : r), verb];
     if (!byRes.has(res)) byRes.set(res, new Map());
-    byRes.get(res)!.set(verb, t.name);
+    byRes.get(res)!.set(act, t.name);
   }
   return new Map([...byRes].filter(([, acts]) => acts.size > 1));
 }
@@ -329,6 +338,46 @@ async function watch(runId: string, opts: { min: number; interval: number; timeo
     out(`\n${run.tests_passed ?? 0}/${run.total_tests ?? 0} passed (${rate.toFixed(1)}%)  ${run.run_url ?? ""}`);
   }
   if (rate < opts.min) die(`Success rate ${rate.toFixed(1)}% is below ${opts.min}%.`);
+}
+
+const DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+export function parseDays(v: string): string[] {
+  const at = (d: string) => DAYS.findIndex((x) => x.startsWith(d.trim().toLowerCase().slice(0, 3))) + 1 || die(`Unknown day "${d}". Use mon, tue, ... or mon-fri.`);
+  if (/^weekdays?$/i.test(v)) v = "mon-fri";
+  if (/^weekends?$/i.test(v)) v = "sat-sun";
+  return v.split(",").flatMap((part) => {
+    const [a, b = a] = part.split("-");
+    const [i, j] = [at(a) - 1, at(b) - 1];
+    return j < i ? die(`"${part}" runs backwards. Use mon-fri or a list like fri,sat,sun.`) : DAYS.slice(i, j + 1);
+  });
+}
+
+// `--daily 09:00`, `--every 6h|15m`, `--cron "<expr>"`, `--days mon-fri` -> `--schedule <json>`
+export const SCHEDULE_HELP = `  --daily <HH:MM>         run once a day at this UTC time
+  --every <6h|15m>        run every N hours or minutes
+  --cron <expression>     run on a cron expression, in UTC
+  --days <mon-fri>        only on these days: mon,wed,fri, mon-fri, weekdays
+`;
+export function scheduleFlags(argv: string[]): string[] {
+  const take = (name: string) => {
+    const i = argv.findIndex((a) => a === `--${name}` || a.startsWith(`--${name}=`));
+    if (i === -1) return undefined;
+    const v = argv[i].includes("=") ? argv[i].slice(argv[i].indexOf("=") + 1) : argv[i + 1];
+    argv.splice(i, argv[i].includes("=") ? 1 : 2);
+    return v ?? die(`--${name} needs a value`);
+  };
+  const [daily, every, cron, days] = [take("daily"), take("every"), take("cron"), take("days")];
+  if ([daily, every, cron].filter(Boolean).length > 1) die("Pass one of --daily, --every or --cron.");
+  const window = days ? { window: { days: parseDays(days) } } : {};
+  let schedule: object | undefined;
+  if (daily) schedule = /^\d{1,2}:\d{2}$/.test(daily) ? { frequency: "daily", time: daily.padStart(5, "0"), ...window } : die(`--daily needs a time like 09:00, got "${daily}"`);
+  if (every) {
+    const m = /^(\d+)\s*(h|m)$/i.exec(every) ?? die(`--every needs a number and h or m, like 6h or 15m, got "${every}"`);
+    schedule = { frequency: m[2].toLowerCase() === "h" ? "every_n_hours" : "every_n_minutes", interval: Number(m[1]), ...window };
+  }
+  if (cron) schedule = days ? die("Put the days in the cron expression.") : { frequency: "cron", expression: cron };
+  if (!schedule && days) die("--days goes with --daily or --every.");
+  return schedule ? [...argv, "--schedule", JSON.stringify(schedule)] : argv;
 }
 
 function takeOpt(argv: string[], name: string, dflt: number) {
@@ -486,7 +535,9 @@ async function main() {
     const near = [...BUILTINS, ...groups.keys(), ...list.map((t) => dash(t.name))].filter((n) => n.includes(cmd) || edits(n, cmd) <= 2).slice(0, 5);
     return die(`Unknown command "${cmd}".${near.length ? ` Did you mean: ${near.join(", ")}?` : ""} Run \`bluejay help\`.`);
   }
-  if (G.help) return void process.stdout.write(toolHelp(tool, label));
+  const isSchedule = /^(create|update)_schedule$/.test(tool.name);
+  if (G.help) return void process.stdout.write(toolHelp(tool, label) + (isSchedule ? `\nShortcuts for --schedule:\n${SCHEDULE_HELP}` : ""));
+  if (isSchedule) args = scheduleFlags([...args]);
   if (!tool.inputSchema.properties?.limit) G.limit = takeOpt(args, "limit", 30);
   const parsed = parseArgs(args, tool);
   if (tool.inputSchema.properties?.page_size && parsed.page_size === undefined && G.limit) parsed.page_size = G.limit;

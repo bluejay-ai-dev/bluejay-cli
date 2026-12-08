@@ -34,7 +34,7 @@ test("tools group into resource/action, singletons stay flat", () => {
   const g = groupTools(["list_simulations", "get_simulation", "queue_simulation_run", "get_simulation_runs", "list_uptime_monitors_v2",
     "get_uptime_monitor_v2", "get_uptime_monitor_series", "evaluate", "bulk_set_digital_human_simulations", "list_elevenlabs_branches", "merge_elevenlabs_branches"].map(t));
   assert.deepEqual([...g.get("simulation")], [["list", "list_simulations"], ["get", "get_simulation"]]);
-  assert.deepEqual([...g.get("simulation-run")], [["queue", "queue_simulation_run"], ["get", "get_simulation_runs"]]);
+  assert.deepEqual([...g.get("simulation-run")], [["queue", "queue_simulation_run"], ["list", "get_simulation_runs"]]);
   assert.deepEqual([...g.get("uptime-monitor-v2")], [["list", "list_uptime_monitors_v2"], ["get", "get_uptime_monitor_v2"]]);
   assert.deepEqual([...g.get("elevenlabs-branch").keys()], ["list", "merge"]);
   assert.equal(g.size, 4);
@@ -62,4 +62,31 @@ test("catalog maps tools to the command you type", async () => {
 test("a $ref-only option takes JSON", () => {
   const sched = { name: "create_schedule", inputSchema: { required: ["simulation_id", "schedule"], properties: { simulation_id: { type: "integer" }, schedule: { anyOf: [{ $ref: "#/$defs/A" }, { $ref: "#/$defs/B" }] } } } };
   assert.deepEqual(parseArgs(["7", "--schedule", '{"frequency":"daily","time":"14:00"}'], sched), { simulation_id: 7, schedule: { frequency: "daily", time: "14:00" } });
+});
+
+test("schedule shortcuts build the schedule object", async () => {
+  const { scheduleFlags, parseDays } = await import("../dist/bluejay.js");
+  const sched = (a) => JSON.parse(scheduleFlags(a).at(-1));
+  assert.deepEqual(sched(["1", "--daily", "9:00", "--days", "mon-fri"]), { frequency: "daily", time: "09:00", window: { days: ["monday", "tuesday", "wednesday", "thursday", "friday"] } });
+  assert.deepEqual(sched(["1", "--every=6h"]), { frequency: "every_n_hours", interval: 6 });
+  assert.deepEqual(sched(["1", "--every", "15m"]), { frequency: "every_n_minutes", interval: 15 });
+  assert.deepEqual(sched(["1", "--cron", "0 9 * * mon-fri"]), { frequency: "cron", expression: "0 9 * * mon-fri" });
+  assert.deepEqual(parseDays("weekends"), ["saturday", "sunday"]);
+  assert.deepEqual(parseDays("Mon,wed,fri"), ["monday", "wednesday", "friday"]);
+  assert.deepEqual(scheduleFlags(["1", "--enabled", "false"]), ["1", "--enabled", "false"]);
+});
+
+test("an @file value is read from the file", async () => {
+  const fs = await import("node:fs");
+  const f = `${process.env.TMPDIR ?? "/tmp"}/bj-test-${process.pid}.json`;
+  fs.writeFileSync(f, '[{"name": "a"}]');
+  const t = { name: "create_digital_humans", inputSchema: { required: ["digital_humans"], properties: { digital_humans: { type: "array", items: { $ref: "#/$defs/X" } }, prompt: { type: "string" } } } };
+  assert.deepEqual(parseArgs([`@${f}`, "--prompt", `@${f}`], t), { digital_humans: [{ name: "a" }], prompt: '[{"name": "a"}]' });
+  assert.deepEqual(parseArgs(["--prompt", "@nobody"], t).prompt, "@nobody");
+  fs.unlinkSync(f);
+});
+
+test("renamed run commands group under simulation-run", () => {
+  const g = groupTools(["get_simulation_runs", "get_simulation_results", "get_simulation_transcript", "queue_simulation_run"].map((name) => ({ name, inputSchema: {} })));
+  assert.deepEqual([...g.get("simulation-run").keys()].sort(), ["list", "queue", "results", "transcript"]);
 });
