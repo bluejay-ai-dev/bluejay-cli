@@ -166,6 +166,8 @@ export function parseArgs(argv: string[], tool: Tool) {
   const open = (tool.inputSchema.required ?? []).filter((r) => !(r in args));
   if (positional.length > open.length) die(`Unexpected argument ${positional.slice(open.length).map((p) => `"${p}"`).join(", ")}. See \`--help\` for options.`);
   positional.forEach((v, i) => (args[open[i]] = coerce(v, props[open[i]])));
+  const missing = open.slice(positional.length);
+  if (missing.length) die(`Missing ${missing.map((m) => `<${dash(m)}>`).join(" ")}. Add --help to see what it takes.`);
   return args;
 }
 
