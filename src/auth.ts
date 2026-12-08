@@ -5,14 +5,23 @@ import { API_BASE } from "./const.js";
 import { questionHidden, c } from "./ui.js";
 import { DRY } from "./flags.js";
 
+// key precedence: env > --api-key <k>/--api-key=<k> > first non-flag arg > prompt
+export function keyFromArgs(argv: string[]): string | undefined {
+  const i = argv.indexOf("--api-key");
+  if (i !== -1 && argv[i + 1]) return argv[i + 1];
+  const eq = argv.find((a) => a.startsWith("--api-key="));
+  if (eq) return eq.slice("--api-key=".length);
+  return argv.slice(2).find((a) => !a.startsWith("-"));
+}
+
 export async function resolveKey(): Promise<string> {
-  const env = process.env.BLUEJAY_API_KEY;
+  const env = process.env.BLUEJAY_API_KEY || keyFromArgs(process.argv);
   if (env) return env;
   if (DRY) return "bj_dryrun_placeholder";
   if (!process.stdin.isTTY) {
     throw new Error(
       "No BLUEJAY_API_KEY set and no terminal to prompt.\n" +
-        "  Re-run with:  BLUEJAY_API_KEY=your_key npx bluejay",
+        "  Re-run with:  BLUEJAY_API_KEY=your_key npx bluejay-onboard",
     );
   }
   process.stdout.write(`  Get a key at ${c.b}https://app.getbluejay.ai/settings/api-keys${c.x}\n`);

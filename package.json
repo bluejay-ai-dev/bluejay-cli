@@ -1,17 +1,32 @@
 {
-  "name": "bluejay",
-  "version": "0.1.0",
-  "description": "One-command onboarding for Bluejay — wires the Bluejay MCP server + skills into your AI coding tools and walks you through your first simulation.",
+  "name": "bluejay-onboard",
+  "version": "0.2.0",
+  "description": "Bluejay CLI: every Bluejay MCP tool as a command, plus one-command onboarding for your AI coding tools.",
   "type": "module",
-  "bin": { "bluejay": "dist/cli.js" },
-  "files": ["dist"],
-  "engines": { "node": ">=18" },
-  "scripts": {
-    "build": "tsup src/cli.ts --format esm --target node18 --clean --minify",
-    "dev": "node --experimental-strip-types src/cli.ts",
-    "prepare": "npm run build"
+  "bin": {
+    "bluejay": "dist/bluejay.js",
+    "bluejay-onboard": "dist/cli.js"
   },
-  "keywords": ["bluejay", "mcp", "voice-agent", "testing", "onboarding"],
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsup src/cli.ts src/bluejay.ts --format esm --target node18 --clean --minify",
+    "dev": "node --experimental-strip-types src/cli.ts",
+    "prepare": "npm run build",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "bluejay",
+    "mcp",
+    "voice-agent",
+    "testing",
+    "onboarding",
+    "cli"
+  ],
   "homepage": "https://getbluejay.ai",
   "license": "MIT",
   "devDependencies": {
