@@ -133,7 +133,9 @@ export function coerce(v: string, s: Schema | undefined): unknown {
     if (v.trim().startsWith("[")) return JSON.parse(v);
     return v.split(",").map((x) => coerce(x.trim(), itemsOf(s)));
   }
-  if (t === "object") return JSON.parse(v);
+  // A schema that only points at shared definitions ($ref) has no type: take JSON when given JSON.
+  const typed = (x: Schema = {}): boolean => !!x.type || !!x.anyOf?.some((y) => typed(y));
+  if (t === "object" || (!typed(s) && /^\s*[{[]/.test(v))) return JSON.parse(v);
   return v;
 }
 

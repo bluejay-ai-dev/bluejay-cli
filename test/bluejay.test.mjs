@@ -58,3 +58,8 @@ test("catalog maps tools to the command you type", async () => {
     ["agent delete", ["agent-id"], true], ["agent get", ["agent-id"], false], ["agent list", [], false], ["evaluate", [], false],
   ]);
 });
+
+test("a $ref-only option takes JSON", () => {
+  const sched = { name: "create_schedule", inputSchema: { required: ["simulation_id", "schedule"], properties: { simulation_id: { type: "integer" }, schedule: { anyOf: [{ $ref: "#/$defs/A" }, { $ref: "#/$defs/B" }] } } } };
+  assert.deepEqual(parseArgs(["7", "--schedule", '{"frequency":"daily","time":"14:00"}'], sched), { simulation_id: 7, schedule: { frequency: "daily", time: "14:00" } });
+});
