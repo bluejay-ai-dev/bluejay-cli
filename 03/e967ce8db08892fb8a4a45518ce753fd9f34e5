@@ -1,0 +1,21 @@
+src/bluejay.ts
+  s_f05afea5e04710::t_8005eb0f0e929a 136-138
+test/bluejay.test.mjs
+  s_f05afea5e04710::t_41a76045caf131 61-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "03e967ce8db08892fb8a4a45518ce753fd9f34e5",
+  "prompts": {},
+  "sessions": {
+    "s_f05afea5e04710": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ce257040-1168-4f61-b744-ec41e4832872",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Lorenzo Taylor <lmtaylor9@dons.usfca.edu>"
+    }
+  }
+}
