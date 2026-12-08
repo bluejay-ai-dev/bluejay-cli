@@ -113,7 +113,7 @@ const typeOf = (s: Schema = {}): string => {
 const itemsOf = (s: Schema = {}): Schema | undefined => s.items ?? s.anyOf?.find((x) => x.items)?.items;
 const dash = (s: string) => s.replace(/_/g, "-");
 export const summary = (s = "", w = 80) => {
-  const t = s.trim().split("\n")[0].split(/\s*[(,:]?\s*(?:via\s+)?(?:Bluejay\s+)?\b(?:GET|POST|PUT|PATCH|DELETE) \//)[0].split(/(?<=\.)\s/)[0].replace(/[\s,:;]+$/, "");
+  const t = s.trim().split(/\n\s*\n/)[0].replace(/\s+/g, " ").split(/\s*[(,:]?\s*(?:via\s+)?(?:Bluejay\s+)?\b(?:GET|POST|PUT|PATCH|DELETE) \//)[0].split(/(?<=\.)\s/)[0].replace(/[\s,:;.]+$/, "");
   return t.length <= w ? t : t.slice(0, t.lastIndexOf(" ", w - 1)) + "…";
 };
 
@@ -168,6 +168,14 @@ export function parseArgs(argv: string[], tool: Tool) {
 
 // ---- noun-verb grouping: list_simulations / get_simulation -> `simulation list|get` ----
 // A tool joins a group when another tool shares its resource; the rest stay flat commands.
+// One entry per tool: the command to type, what it does, its required args, whether it asks first.
+export function catalog(list: Tool[]) {
+  const byTool = new Map([...groupTools(list)].flatMap(([res, acts]) => [...acts].map(([verb, name]) => [name, `${res} ${verb}`] as const)));
+  return list
+    .map((t) => ({ command: byTool.get(t.name) ?? dash(t.name), tool: t.name, summary: summary(t.description, 1000), required: (t.inputSchema.required ?? []).map(dash), confirms: risky(t) }))
+    .sort((a, b) => a.command.localeCompare(b.command));
+}
+
 export function groupTools(list: Tool[]) {
   const rest = (n: string) => n.slice(n.indexOf("_") + 1);
   const singular = (r: string) => (/(ch|sh|x)es(_v\d+)?$/.test(r) ? r.replace(/es(_v\d+)?$/, "$1") : r.replace(/([^s])s(_v\d+)?$/, "$1$2"));
@@ -276,6 +284,7 @@ Other:
   login [--with-token]             log in in the browser, or pipe an API key on stdin
   logout                           forget saved credentials
   auth status | auth token         show who you are logged in as | print the credential
+  help --all [--json]              every command with what it does, one per line
   tools [filter] [--json]          every command, flat (schemas with --json)
   api <METHOD> <path> [--input]    call the REST API directly, e.g. bluejay api GET /v1/all-agents
   completion <zsh|bash>            shell completion script
@@ -417,6 +426,16 @@ async function main() {
 
   const list = await tools();
   const groups = groupTools(list);
+  if ((!cmd || cmd === "help") && rest[0] === "--all") {
+    const all = catalog(list);
+    if (G.json || G.jq) return emit(all);
+    const w = Math.max(...all.map((c) => (c.command + c.required.map((a) => ` <${a}>`).join("")).length));
+    const room = Math.max(40, (process.stdout.columns || 160) - w - 2);
+    return out(all.map((c) => {
+      const text = c.summary + (c.confirms ? " (asks first)" : "");
+      return `${(c.command + c.required.map((a) => ` <${a}>`).join("")).padEnd(w + 2)}${text.length > room ? text.slice(0, room - 1) + "…" : text}`;
+    }).join("\n"));
+  }
   if (!cmd || cmd === "help") return void process.stdout.write(HELP(groups));
 
   if (cmd === "tools") {

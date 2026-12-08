@@ -49,3 +49,12 @@ test("boolean literals 0/no consume the value, not a positional", () => {
   assert.deepEqual(parseArgs(["5", "--enabled", "no"], tool), { simulation_id: 5, enabled: false });
   assert.deepEqual(parseArgs(["--enabled", "0", "6"], tool), { simulation_id: 6, enabled: false });
 });
+
+test("catalog maps tools to the command you type", async () => {
+  const { catalog } = await import("../dist/bluejay.js");
+  const t = (name, required = []) => ({ name, description: `Do ${name}. More.`, inputSchema: { required, properties: {} } });
+  const c = catalog([t("list_agents"), t("get_agent", ["agent_id"]), t("delete_agent", ["agent_id"]), t("evaluate")]);
+  assert.deepEqual(c.map((x) => [x.command, x.required, x.confirms]), [
+    ["agent delete", ["agent-id"], true], ["agent get", ["agent-id"], false], ["agent list", [], false], ["evaluate", [], false],
+  ]);
+});
