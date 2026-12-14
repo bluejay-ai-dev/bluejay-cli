@@ -82,7 +82,7 @@ test("an @file value is read from the file", async () => {
   fs.writeFileSync(f, '[{"name": "a"}]');
   const t = { name: "create_digital_humans", inputSchema: { required: ["digital_humans"], properties: { digital_humans: { type: "array", items: { $ref: "#/$defs/X" } }, prompt: { type: "string" } } } };
   assert.deepEqual(parseArgs([`@${f}`, "--prompt", `@${f}`], t), { digital_humans: [{ name: "a" }], prompt: '[{"name": "a"}]' });
-  assert.deepEqual(parseArgs(["--prompt", "@nobody"], t).prompt, "@nobody");
+  assert.deepEqual(parseArgs(["[]", "--prompt", "@nobody"], t).prompt, "@nobody");
   fs.unlinkSync(f);
 });
 
